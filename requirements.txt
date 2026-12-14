@@ -1,0 +1,11 @@
+# CPU-only build. torch/torchvision wheels with the "+cpu" local version come from
+#   https://download.pytorch.org/whl/cpu
+# Everything else is from PyPI.
+torch==2.15.0+cpu
+torchvision==0.29.2+cpu
+open_clip_torch==4.3.0
+onnx==1.23.2
+onnxruntime==1.32.0
+numpy==2.4.6
+pillow==13.0.0
+pyarrow==26.0.1

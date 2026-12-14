@@ -1,0 +1,126 @@
+{
+  "weights": {
+    "open_clip_model": "ViT-B-32",
+    "pretrained_tag": "laion2b_s34b_b79k",
+    "hf_repo": "laion/CLIP-ViT-B-32-laion2B-s34B-b79K",
+    "hf_file": "open_clip_model.safetensors",
+    "hf_sha256": "ac4f8c4b88af6d963118cbf40ad93176d092abbedfcb752601ae1866352656e6",
+    "open_clip_version": "4.3.0",
+    "embed_dim": 512
+  },
+  "preprocess": {
+    "input": "RGB",
+    "resize": {
+      "size": 224,
+      "mode": "shorter_side_to_size",
+      "interpolation": "bicubic",
+      "antialias": true
+    },
+    "crop": {
+      "size": [
+        224,
+        224
+      ],
+      "mode": "center"
+    },
+    "to_tensor": {
+      "scale": "uint8 / 255 -> [0, 1]",
+      "layout": "NCHW",
+      "dtype": "float32"
+    },
+    "mean": [
+      0.48145466,
+      0.4578275,
+      0.40821073
+    ],
+    "std": [
+      0.26862954,
+      0.26130258,
+      0.27577711
+    ],
+    "onnx_input": {
+      "name": "pixel_values",
+      "shape": [
+        "batch",
+        3,
+        224,
+        224
+      ]
+    }
+  },
+  "text": {
+    "tokenizer": "open_clip SimpleTokenizer (CLIP BPE)",
+    "vocab_file": "bpe_simple_vocab_16e6 (bundled with open_clip)",
+    "context_length": 77,
+    "pad_id": 0,
+    "sot_id": 49406,
+    "eot_id": 49407,
+    "padding": "right pad with 0",
+    "onnx_inputs": {
+      "input_ids": {
+        "dtype": "int64",
+        "shape": [
+          "batch",
+          77
+        ]
+      },
+      "attention_mask": {
+        "dtype": "int64",
+        "shape": [
+          "batch",
+          77
+        ],
+        "note": "1 = token, 0 = pad"
+      }
+    }
+  },
+  "outputs": {
+    "image_embedding": {
+      "dtype": "float32",
+      "shape": [
+        "batch",
+        512
+      ],
+      "normalised": "l2"
+    },
+    "text_embedding": {
+      "dtype": "float32",
+      "shape": [
+        "batch",
+        512
+      ],
+      "normalised": "l2"
+    },
+    "similarity": "dot product == cosine similarity"
+  },
+  "quantisation": {
+    "api": "onnxruntime.quantization.quantize_dynamic",
+    "weight_type": "QInt8",
+    "per_channel": false,
+    "reduce_range": false,
+    "activations": "dynamic, per-tensor",
+    "onnx_opset": 17,
+    "onnxruntime": "1.32.0",
+    "text_tower_int8_mixed_excluded_nodes": [
+      "/transformer/resblocks.0/mlp/c_proj/MatMul",
+      "/transformer/resblocks.1/mlp/c_proj/MatMul",
+      "/transformer/resblocks.2/mlp/c_proj/MatMul",
+      "/transformer/resblocks.3/mlp/c_proj/MatMul",
+      "/transformer/resblocks.4/mlp/c_proj/MatMul",
+      "/transformer/resblocks.5/mlp/c_proj/MatMul",
+      "/transformer/resblocks.6/mlp/c_proj/MatMul",
+      "/transformer/resblocks.7/mlp/c_proj/MatMul",
+      "/transformer/resblocks.8/mlp/c_proj/MatMul",
+      "/transformer/resblocks.9/mlp/c_proj/MatMul",
+      "/transformer/resblocks.10/mlp/c_proj/MatMul",
+      "/transformer/resblocks.11/mlp/c_proj/MatMul"
+    ]
+  },
+  "artifacts_bytes": {
+    "image_fp32": 351575326,
+    "text_fp32": 253899091,
+    "image_int8": 88675931,
+    "text_int8": 64125839,
+    "text_int8_mixed": 101859303
+  }
+}
