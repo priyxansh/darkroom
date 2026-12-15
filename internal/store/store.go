@@ -43,10 +43,14 @@ func Open(path string) (*Store, error) {
 	// Pragmas in the DSN apply to every connection the pool opens. foreign_keys
 	// is per-connection, and journal_mode is persistent once set on the file.
 	// Path segments are escaped so spaces, '?' and '#' in a directory name work.
+	// _txlock=immediate makes BeginTx take the write lock up front, so a
+	// read-then-write transaction cannot lose an upgrade race with another
+	// process; busy_timeout then serialises the contenders instead of failing.
 	dsn := "file:" + (&url.URL{Path: path}).EscapedPath() +
 		"?_pragma=journal_mode(WAL)" +
 		"&_pragma=foreign_keys(1)" +
-		"&_pragma=busy_timeout(5000)"
+		"&_pragma=busy_timeout(5000)" +
+		"&_txlock=immediate"
 
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {

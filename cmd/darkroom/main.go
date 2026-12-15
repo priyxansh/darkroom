@@ -8,9 +8,11 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"darkroom/internal/scan"
 	"darkroom/internal/store"
+	"darkroom/internal/worker"
 )
 
 func main() {
@@ -22,7 +24,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: darkroom init|scan [flags]")
+		return fmt.Errorf("usage: darkroom init|scan|work [flags]")
 	}
 
 	switch args[0] {
@@ -76,7 +78,46 @@ func run(args []string) error {
 		fmt.Printf("files seen %d, new %d, changed %d, skipped %d, jobs enqueued %d\n",
 			sum.Seen, sum.New, sum.Changed, sum.Skipped, sum.Enqueued)
 		return nil
+	case "work":
+		fs := flag.NewFlagSet("work", flag.ContinueOnError)
+		dbPath := fs.String("db", "./darkroom.db", "path to the SQLite database")
+		poll := fs.Duration("poll", worker.DefaultPoll, "wait between empty polls")
+		leaseSeconds := fs.Int("lease", int(worker.DefaultLease/time.Second), "lease duration in seconds")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() > 0 {
+			return fmt.Errorf("work: unexpected arguments: %v", fs.Args())
+		}
+		if *poll <= 0 {
+			return fmt.Errorf("work: --poll must be positive")
+		}
+		if *leaseSeconds <= 0 {
+			return fmt.Errorf("work: --lease must be positive")
+		}
+
+		s, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer s.Close()
+
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+
+		w := worker.New(s, "", worker.Options{
+			Poll:   *poll,
+			Lease:  time.Duration(*leaseSeconds) * time.Second,
+			Logger: slog.New(slog.NewTextHandler(os.Stderr, nil)),
+		})
+		sum, err := w.Run(ctx)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("jobs done %d, failed %d, dead %d, dropped %d\n",
+			sum.Done, sum.Failed, sum.Dead, sum.Dropped)
+		return nil
 	default:
-		return fmt.Errorf("unknown subcommand %q (usage: darkroom init|scan [flags])", args[0])
+		return fmt.Errorf("unknown subcommand %q (usage: darkroom init|scan|work [flags])", args[0])
 	}
 }
