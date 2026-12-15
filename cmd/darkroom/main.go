@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"darkroom/internal/scan"
+	"darkroom/internal/status"
 	"darkroom/internal/store"
 	"darkroom/internal/worker"
 )
@@ -24,7 +26,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: darkroom init|scan|work [flags]")
+		return fmt.Errorf("usage: darkroom init|scan|work|status [flags]")
 	}
 
 	switch args[0] {
@@ -117,7 +119,31 @@ func run(args []string) error {
 		fmt.Printf("jobs done %d, failed %d, dead %d, dropped %d\n",
 			sum.Done, sum.Failed, sum.Dead, sum.Dropped)
 		return nil
+	case "status":
+		fs := flag.NewFlagSet("status", flag.ContinueOnError)
+		dbPath := fs.String("db", "./darkroom.db", "path to the SQLite database")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() > 0 {
+			return fmt.Errorf("status: unexpected arguments: %v", fs.Args())
+		}
+
+		if _, err := os.Stat(*dbPath); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("status: database %s does not exist", *dbPath)
+			}
+			return fmt.Errorf("status: %w", err)
+		}
+
+		s, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer s.Close()
+
+		return status.Print(context.Background(), s)
 	default:
-		return fmt.Errorf("unknown subcommand %q (usage: darkroom init|scan|work [flags])", args[0])
+		return fmt.Errorf("unknown subcommand %q (usage: darkroom init|scan|work|status [flags])", args[0])
 	}
 }
