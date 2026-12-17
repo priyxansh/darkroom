@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"runtime/debug"
 	"time"
 
 	"darkroom/internal/store"
@@ -142,8 +143,8 @@ func (w *Worker) execute(job store.Job) result {
 	ctx := context.WithoutCancel(context.Background())
 	started := time.Now()
 
-	if err := w.opts.Handler(ctx, job); err != nil {
-		delay := w.backoff(job.Attempts + 1)
+	if err := w.invoke(ctx, job); err != nil {
+		delay := w.backoff(job.Attempts)
 		state, ok, ferr := w.store.FailJob(ctx, job.ID, w.owner, time.Now().Add(delay).UnixMilli(), err.Error())
 		if ferr != nil {
 			w.log.Error("record failure", "job", job.ID, "error", ferr)
@@ -155,11 +156,11 @@ func (w *Worker) execute(job store.Job) result {
 		}
 		if state == "dead" {
 			w.log.Error("job dead-lettered", "job", job.ID, "kind", job.Kind, "file", job.FileID,
-				"attempts", job.Attempts+1, "error", err)
+				"attempts", job.Attempts, "error", err)
 			return resultDead
 		}
 		w.log.Warn("job failed, will retry", "job", job.ID, "kind", job.Kind, "file", job.FileID,
-			"attempt", job.Attempts+1, "retry_in", delay, "error", err)
+			"attempt", job.Attempts, "retry_in", delay, "error", err)
 		return resultRetried
 	}
 
@@ -175,6 +176,19 @@ func (w *Worker) execute(job store.Job) result {
 	w.log.Debug("job done", "job", job.ID, "kind", job.Kind, "file", job.FileID,
 		"took", time.Since(started).Round(time.Millisecond))
 	return resultDone
+}
+
+// invoke runs the handler, turning a panic into an ordinary error so one bad
+// job fails and retries instead of taking the worker down with it.
+func (w *Worker) invoke(ctx context.Context, job store.Job) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			w.log.Error("handler panicked", "job", job.ID, "kind", job.Kind, "file", job.FileID,
+				"panic", p, "stack", string(debug.Stack()))
+			err = fmt.Errorf("handler panic: %v", p)
+		}
+	}()
+	return w.opts.Handler(ctx, job)
 }
 
 // backoff returns the wait before attempt n (1-based), doubling each time.
