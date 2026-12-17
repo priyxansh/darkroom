@@ -156,7 +156,15 @@ func (s *Scanner) process(ctx context.Context, path string, fi fs.FileInfo) (out
 		return outcomeUnchanged, false, err
 	}
 	if found && existing.SizeBytes == fi.Size() && existing.MTimeNS == fi.ModTime().UnixNano() && existing.SHA256 != nil {
-		return outcomeUnchanged, false, nil
+		// Nothing to rehash, but the file still needs a job unless one is
+		// already finished or in flight. This is the only place a file whose
+		// job dead-lettered is picked up again, since an unchanged file never
+		// reaches RecordFileAndEnqueue below.
+		enqueued, err := s.store.EnqueueIfNotDone(ctx, existing.ID, store.JobKindEmbed)
+		if err != nil {
+			return outcomeUnchanged, false, err
+		}
+		return outcomeUnchanged, enqueued, nil
 	}
 
 	f, err := os.Open(path)
