@@ -27,12 +27,14 @@ var imageExts = map[string]bool{
 
 // Summary counts what one scan pass did. Seen always equals
 // New+Changed+Skipped, where Skipped covers both unchanged files and files
-// that could not be read.
+// that could not be read. Removed counts rows deleted because the file behind
+// them is gone.
 type Summary struct {
 	Seen     int
 	New      int
 	Changed  int
 	Skipped  int
+	Removed  int
 	Enqueued int
 }
 
@@ -71,11 +73,19 @@ func (s *Scanner) Run(ctx context.Context, root string) (Summary, error) {
 		return sum, fmt.Errorf("scan: root %s is not a directory", root)
 	}
 
+	// Paths that still exist this pass. Every row under root that is not in
+	// here belongs to a file that has been deleted since the last pass.
+	seen := make(map[string]struct{})
+	// A subtree that could not be read is not evidence that its files are
+	// gone, so any walk error turns the removal pass off for this scan.
+	prunable := true
+
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if walkErr != nil {
+			prunable = false
 			s.log.Warn("skipping unreadable path", "path", path, "error", walkErr)
 			if d != nil && d.IsDir() {
 				return filepath.SkipDir
@@ -104,6 +114,7 @@ func (s *Scanner) Run(ctx context.Context, root string) (Summary, error) {
 		if !isImage(path) {
 			return nil
 		}
+		seen[path] = struct{}{}
 
 		fi, err := d.Info()
 		if err != nil {
@@ -136,7 +147,23 @@ func (s *Scanner) Run(ctx context.Context, root string) (Summary, error) {
 		}
 		return nil
 	})
-	return sum, err
+	if err != nil {
+		return sum, err
+	}
+	if !prunable {
+		s.log.Warn("skipping removal pass: some paths could not be read", "root", root)
+		return sum, nil
+	}
+
+	removed, err := s.store.DeleteMissingFiles(ctx, root, seen)
+	if err != nil {
+		return sum, err
+	}
+	sum.Removed = removed
+	if removed > 0 {
+		s.log.Info("removed files that are no longer on disk", "root", root, "removed", removed)
+	}
+	return sum, nil
 }
 
 type outcome int

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"runtime/debug"
 	"time"
 
 	"darkroom/internal/store"
@@ -19,6 +20,10 @@ const (
 	FakeJobDuration    = 100 * time.Millisecond
 	DefaultBackoffBase = time.Second
 	DefaultBackoffMax  = time.Minute
+	// DefaultGrace bounds a single handler run. It is also the shutdown
+	// grace: a job already in flight when the loop is cancelled gets at most
+	// this long before its context is cancelled.
+	DefaultGrace = 30 * time.Second
 )
 
 // Options configures a Worker. Zero values fall back to the defaults above.
@@ -27,6 +32,7 @@ type Options struct {
 	Lease       time.Duration
 	BackoffBase time.Duration
 	BackoffMax  time.Duration
+	Grace       time.Duration
 	Logger      *slog.Logger
 	// Handler runs the job body. When nil the fake body is used: sleep
 	// FakeJobDuration and report success.
@@ -65,6 +71,9 @@ func New(st *store.Store, owner string, opts Options) *Worker {
 	}
 	if opts.BackoffMax <= 0 {
 		opts.BackoffMax = DefaultBackoffMax
+	}
+	if opts.Grace <= 0 {
+		opts.Grace = DefaultGrace
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
@@ -110,7 +119,7 @@ func (w *Worker) Run(ctx context.Context) (Summary, error) {
 			continue
 		}
 
-		switch w.execute(job) {
+		switch w.execute(ctx, job) {
 		case resultDone:
 			sum.Done++
 		case resultRetried:
@@ -136,15 +145,21 @@ const (
 	resultDropped
 )
 
-// execute runs the job body and records the outcome. Its writes use a context
-// that is not cancelled, so a job in flight is always finished.
-func (w *Worker) execute(job store.Job) result {
-	ctx := context.WithoutCancel(context.Background())
+// execute runs the job body and records the outcome. The handler runs on a
+// context that survives cancellation of the run context, so an in-flight job is
+// not cut off mid-write by Ctrl-C, but that context carries the grace deadline:
+// shutdown waits at most Grace for the job to finish. The writes that record the
+// outcome are not cancellable at all, so the attempt always leaves a trace.
+func (w *Worker) execute(ctx context.Context, job store.Job) result {
+	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), w.opts.Grace)
+	defer cancel()
+
+	writeCtx := context.WithoutCancel(ctx)
 	started := time.Now()
 
-	if err := w.opts.Handler(ctx, job); err != nil {
-		delay := w.backoff(job.Attempts + 1)
-		state, ok, ferr := w.store.FailJob(ctx, job.ID, w.owner, time.Now().Add(delay).UnixMilli(), err.Error())
+	if err := w.invoke(runCtx, job); err != nil {
+		delay := w.backoff(job.Attempts)
+		state, ok, ferr := w.store.FailJob(writeCtx, job.ID, w.owner, time.Now().Add(delay).UnixMilli(), err.Error())
 		if ferr != nil {
 			w.log.Error("record failure", "job", job.ID, "error", ferr)
 			return resultDropped
@@ -155,15 +170,15 @@ func (w *Worker) execute(job store.Job) result {
 		}
 		if state == "dead" {
 			w.log.Error("job dead-lettered", "job", job.ID, "kind", job.Kind, "file", job.FileID,
-				"attempts", job.Attempts+1, "error", err)
+				"attempts", job.Attempts, "error", err)
 			return resultDead
 		}
 		w.log.Warn("job failed, will retry", "job", job.ID, "kind", job.Kind, "file", job.FileID,
-			"attempt", job.Attempts+1, "retry_in", delay, "error", err)
+			"attempt", job.Attempts, "retry_in", delay, "error", err)
 		return resultRetried
 	}
 
-	ok, err := w.store.CompleteJob(ctx, job.ID, w.owner)
+	ok, err := w.store.CompleteJob(writeCtx, job.ID, w.owner)
 	if err != nil {
 		w.log.Error("record completion", "job", job.ID, "error", err)
 		return resultDropped
@@ -175,6 +190,19 @@ func (w *Worker) execute(job store.Job) result {
 	w.log.Debug("job done", "job", job.ID, "kind", job.Kind, "file", job.FileID,
 		"took", time.Since(started).Round(time.Millisecond))
 	return resultDone
+}
+
+// invoke runs the handler, turning a panic into an ordinary error so one bad
+// job fails and retries instead of taking the worker down with it.
+func (w *Worker) invoke(ctx context.Context, job store.Job) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			w.log.Error("handler panicked", "job", job.ID, "kind", job.Kind, "file", job.FileID,
+				"panic", p, "stack", string(debug.Stack()))
+			err = fmt.Errorf("handler panic: %v", p)
+		}
+	}()
+	return w.opts.Handler(ctx, job)
 }
 
 // backoff returns the wait before attempt n (1-based), doubling each time.

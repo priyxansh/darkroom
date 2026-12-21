@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 )
 
 // JobKindEmbed is the kind of job that produces a file's embedding.
@@ -149,4 +151,88 @@ func (s *Store) EnqueueIfNotDone(ctx context.Context, fileID int64, kind string)
 		return false, fmt.Errorf("store: enqueue %s job for file %d: %w", kind, fileID, err)
 	}
 	return n > 0, nil
+}
+// DeleteMissingFiles removes every file row under root whose path is not in
+// keep and returns how many rows went. The file's jobs go with it through the
+// ON DELETE CASCADE on jobs.file_id, so a deleted photo cannot leave a job that
+// keeps opening a path that is no longer there.
+func (s *Store) DeleteMissingFiles(ctx context.Context, root string, keep map[string]struct{}) (int, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, path FROM files WHERE path LIKE ? ESCAPE '\'`, likeUnder(root))
+	if err != nil {
+		return 0, fmt.Errorf("store: list files under %s: %w", root, err)
+	}
+
+	var stale []int64
+	for rows.Next() {
+		var (
+			id   int64
+			path string
+		)
+		if err := rows.Scan(&id, &path); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("store: list files under %s: %w", root, err)
+		}
+		if _, ok := keep[path]; !ok {
+			stale = append(stale, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, fmt.Errorf("store: list files under %s: %w", root, err)
+	}
+	rows.Close()
+
+	if len(stale) == 0 {
+		return 0, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Chunked so a large library does not hit the bound on statement variables.
+	const chunk = 400
+	removed := 0
+	for start := 0; start < len(stale); start += chunk {
+		end := start + chunk
+		if end > len(stale) {
+			end = len(stale)
+		}
+		batch := stale[start:end]
+		args := make([]any, len(batch))
+		marks := make([]string, len(batch))
+		for i, id := range batch {
+			args[i] = id
+			marks[i] = "?"
+		}
+		res, err := tx.ExecContext(ctx,
+			`DELETE FROM files WHERE id IN (`+strings.Join(marks, ", ")+`)`, args...)
+		if err != nil {
+			return 0, fmt.Errorf("store: delete missing files under %s: %w", root, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, fmt.Errorf("store: delete missing files under %s: %w", root, err)
+		}
+		removed += int(n)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("store: delete missing files under %s: %w", root, err)
+	}
+	return removed, nil
+}
+
+// likeUnder returns a LIKE pattern matching every path below root, with the
+// pattern metacharacters in root itself escaped.
+func likeUnder(root string) string {
+	prefix := root
+	if !strings.HasSuffix(prefix, string(os.PathSeparator)) {
+		prefix += string(os.PathSeparator)
+	}
+	escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(prefix)
+	return escaped + "%"
 }

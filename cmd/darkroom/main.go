@@ -24,6 +24,19 @@ func main() {
 	}
 }
 
+// signalContext cancels on the first SIGINT or SIGTERM and returns the function
+// that uninstalls the handler. The handler is uninstalled as soon as the first
+// signal arrives, so a second Ctrl-C takes the default action and terminates the
+// process instead of being swallowed by a context that is already cancelled.
+func signalContext() (context.Context, context.CancelFunc) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
+	return ctx, stop
+}
+
 func run(args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("usage: darkroom init|scan|work|status [flags]")
@@ -70,21 +83,22 @@ func run(args []string) error {
 		}
 		defer s.Close()
 
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		ctx, stop := signalContext()
 		defer stop()
 
 		sum, err := scan.New(s, slog.New(slog.NewTextHandler(os.Stderr, nil))).Run(ctx, *root)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("files seen %d, new %d, changed %d, skipped %d, jobs enqueued %d\n",
-			sum.Seen, sum.New, sum.Changed, sum.Skipped, sum.Enqueued)
+		fmt.Printf("files seen %d, new %d, changed %d, skipped %d, removed %d, jobs enqueued %d\n",
+			sum.Seen, sum.New, sum.Changed, sum.Skipped, sum.Removed, sum.Enqueued)
 		return nil
 	case "work":
 		fs := flag.NewFlagSet("work", flag.ContinueOnError)
 		dbPath := fs.String("db", "./darkroom.db", "path to the SQLite database")
 		poll := fs.Duration("poll", worker.DefaultPoll, "wait between empty polls")
 		leaseSeconds := fs.Int("lease", int(worker.DefaultLease/time.Second), "lease duration in seconds")
+		graceSeconds := fs.Int("grace", int(worker.DefaultGrace/time.Second), "longest a single job may run, and the shutdown grace period, in seconds")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -97,6 +111,9 @@ func run(args []string) error {
 		if *leaseSeconds <= 0 {
 			return fmt.Errorf("work: --lease must be positive")
 		}
+		if *graceSeconds <= 0 {
+			return fmt.Errorf("work: --grace must be positive")
+		}
 
 		s, err := store.Open(*dbPath)
 		if err != nil {
@@ -104,12 +121,13 @@ func run(args []string) error {
 		}
 		defer s.Close()
 
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		ctx, stop := signalContext()
 		defer stop()
 
 		w := worker.New(s, "", worker.Options{
 			Poll:   *poll,
 			Lease:  time.Duration(*leaseSeconds) * time.Second,
+			Grace:  time.Duration(*graceSeconds) * time.Second,
 			Logger: slog.New(slog.NewTextHandler(os.Stderr, nil)),
 		})
 		sum, err := w.Run(ctx)

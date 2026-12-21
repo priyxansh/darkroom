@@ -144,8 +144,8 @@ func TestWorkerRetriesThenSucceeds(t *testing.T) {
 	for {
 		state, attempts := jobRow(t, st, fileID)
 		if state == "done" {
-			if attempts != 2 {
-				t.Fatalf("attempts = %d, want 2 failures before success", attempts)
+			if attempts != 3 {
+				t.Fatalf("attempts = %d, want 3 (two failures and the success)", attempts)
 			}
 			break
 		}
