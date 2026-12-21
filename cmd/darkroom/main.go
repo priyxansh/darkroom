@@ -90,8 +90,8 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("files seen %d, new %d, changed %d, skipped %d, jobs enqueued %d\n",
-			sum.Seen, sum.New, sum.Changed, sum.Skipped, sum.Enqueued)
+		fmt.Printf("files seen %d, new %d, changed %d, skipped %d, removed %d, jobs enqueued %d\n",
+			sum.Seen, sum.New, sum.Changed, sum.Skipped, sum.Removed, sum.Enqueued)
 		return nil
 	case "work":
 		fs := flag.NewFlagSet("work", flag.ContinueOnError)
