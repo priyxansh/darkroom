@@ -126,6 +126,32 @@ func (s *Store) RecordFileAndEnqueue(ctx context.Context, rec FileRecord, kind s
 	return id, n > 0, nil
 }
 
+// EnqueueIfNotDone enqueues one job of kind for fileID unless the file already
+// has a finished job of that kind or a live one, and reports whether a job was
+// inserted. A file whose last job dead-lettered gets a fresh queued job, which
+// is what makes a failed file retryable without the file itself changing.
+func (s *Store) EnqueueIfNotDone(ctx context.Context, fileID int64, kind string) (bool, error) {
+	// The WHERE clause is not optional here: it keeps the parser out of the
+	// upsert's ON keyword and makes the INSERT ... SELECT unambiguous.
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO jobs (kind, file_id)
+		SELECT ?, ?
+		WHERE NOT EXISTS (
+			SELECT 1 FROM jobs
+			WHERE kind = ? AND file_id = ? AND state = 'done'
+		)
+		ON CONFLICT DO NOTHING`,
+		kind, fileID, kind, fileID,
+	)
+	if err != nil {
+		return false, fmt.Errorf("store: enqueue %s job for file %d: %w", kind, fileID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("store: enqueue %s job for file %d: %w", kind, fileID, err)
+	}
+	return n > 0, nil
+}
 // DeleteMissingFiles removes every file row under root whose path is not in
 // keep and returns how many rows went. The file's jobs go with it through the
 // ON DELETE CASCADE on jobs.file_id, so a deleted photo cannot leave a job that
