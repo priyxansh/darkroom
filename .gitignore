@@ -6,3 +6,6 @@ data/
 darkroom.db
 *.db-wal
 *.db-shm
+
+# Internal Docs
+_docs/
