@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -52,11 +53,17 @@ func search(args []string) error {
 	if err != nil {
 		return err
 	}
-	if *asJSON {
-		return json.NewEncoder(os.Stdout).Encode(matches)
+	return printMatches(os.Stdout, matches, *asJSON)
+}
+
+func printMatches(out io.Writer, matches []store.Match, asJSON bool) error {
+	if asJSON {
+		return json.NewEncoder(out).Encode(matches)
 	}
 	for _, m := range matches {
-		fmt.Printf("%d\\t%.6f\\t%s\\n", m.Rank, m.Distance, m.Path)
+		if _, err := fmt.Fprintf(out, "%d\t%.6f\t%s\n", m.Rank, m.Distance, m.Path); err != nil {
+			return err
+		}
 	}
 	return nil
 }
