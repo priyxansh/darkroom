@@ -41,7 +41,7 @@ func signalContext() (context.Context, context.CancelFunc) {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: darkroom init|scan|work|status [flags]")
+		return fmt.Errorf("usage: darkroom init|scan|work|search|status [flags]")
 	}
 
 	switch args[0] {
@@ -143,6 +143,8 @@ func run(args []string) error {
 		fmt.Printf("jobs done %d, failed %d, dead %d, dropped %d, write failed (job still live) %d\n",
 			sum.Done, sum.Failed, sum.Dead, sum.Dropped, sum.WriteFailed)
 		return nil
+	case "search":
+		return search(args[1:])
 	case "status":
 		fs := flag.NewFlagSet("status", flag.ContinueOnError)
 		dbPath := fs.String("db", "./darkroom.db", "path to the SQLite database")
@@ -168,6 +170,6 @@ func run(args []string) error {
 
 		return status.Print(context.Background(), s)
 	default:
-		return fmt.Errorf("unknown subcommand %q (usage: darkroom init|scan|work|status [flags])", args[0])
+		return fmt.Errorf("unknown subcommand %q (usage: darkroom init|scan|work|search|status [flags])", args[0])
 	}
 }
