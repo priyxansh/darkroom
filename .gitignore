@@ -1,9 +1,9 @@
 .venv/
 __pycache__/
 *.pyc
-artifacts/*.onnx
+artifacts/**/*.onnx
 data/
-darkroom.db
+*.db
 *.db-wal
 *.db-shm
 
