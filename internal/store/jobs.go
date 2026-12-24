@@ -180,3 +180,9 @@ func (s *Store) FailJob(ctx context.Context, jobID int64, owner string, nextAvai
 	}
 	return state, true, nil
 }
+
+func (s *Store) RenewLease(ctx context.Context, id int64, owner string, lease time.Duration) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET lease_expires_at=?
+ WHERE id=? AND state='claimed' AND lease_owner=?`, time.Now().Add(lease).UnixMilli(), id, owner)
+	return err
+}

@@ -102,6 +102,7 @@ func TestPrintMixedStates(t *testing.T) {
 
 	for _, want := range []string{
 		"Files: 6 total, 5 with sha256",
+		"Index: 6 files, 0 vectors, 6 files without a vector",
 		"queued   2",
 		"claimed  1",
 		"done     1",

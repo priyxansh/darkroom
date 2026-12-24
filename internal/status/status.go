@@ -34,6 +34,7 @@ func Print(ctx context.Context, st *store.Store) error {
 	}
 
 	fmt.Fprintf(os.Stdout, "Files: %d total, %d with sha256\n", files.Total, files.Hashed)
+	fmt.Fprintf(os.Stdout, "Index: %d files, %d vectors, %d files without a vector\n", files.Total, files.Vectors, files.Missing)
 	fmt.Fprintln(os.Stdout)
 
 	fmt.Fprintln(os.Stdout, "Jobs by state:")

@@ -152,6 +152,7 @@ func (s *Store) EnqueueIfNotDone(ctx context.Context, fileID int64, kind string)
 	}
 	return n > 0, nil
 }
+
 // DeleteMissingFiles removes every file row under root whose path is not in
 // keep and returns how many rows went. The file's jobs go with it through the
 // ON DELETE CASCADE on jobs.file_id, so a deleted photo cannot leave a job that
@@ -235,4 +236,10 @@ func likeUnder(root string) string {
 	}
 	escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(prefix)
 	return escaped + "%"
+}
+
+func (s *Store) FilePath(ctx context.Context, id int64) (string, error) {
+	var path string
+	err := s.db.QueryRowContext(ctx, "SELECT path FROM files WHERE id=?", id).Scan(&path)
+	return path, err
 }

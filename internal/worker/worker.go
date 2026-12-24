@@ -10,14 +10,15 @@ import (
 	"runtime/debug"
 	"time"
 
+	"darkroom/embedder"
 	"darkroom/internal/store"
 )
 
 // Defaults for the loop and the retry schedule.
 const (
-	DefaultPoll        = 250 * time.Millisecond
-	DefaultLease       = 60 * time.Second
-	FakeJobDuration    = 100 * time.Millisecond
+	DefaultPoll  = 250 * time.Millisecond
+	DefaultLease = 60 * time.Second
+
 	DefaultBackoffBase = time.Second
 	DefaultBackoffMax  = time.Minute
 	// DefaultGrace bounds a single handler run. It is also the shutdown
@@ -34,17 +35,20 @@ type Options struct {
 	BackoffMax  time.Duration
 	Grace       time.Duration
 	Logger      *slog.Logger
-	// Handler runs the job body. When nil the fake body is used: sleep
-	// FakeJobDuration and report success.
+	Embedder    interface {
+		Ready(context.Context) error
+		Embed(context.Context, string, string) ([]int8, error)
+	}
 	Handler func(context.Context, store.Job) error
 }
 
 // Summary counts what one Run did.
 type Summary struct {
-	Done    int
-	Failed  int
-	Dead    int
-	Dropped int
+	Done        int
+	Failed      int
+	Dead        int
+	Dropped     int
+	WriteFailed int
 }
 
 // Worker claims jobs one at a time and finishes them.
@@ -78,9 +82,6 @@ func New(st *store.Store, owner string, opts Options) *Worker {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
-	if opts.Handler == nil {
-		opts.Handler = fakeHandler
-	}
 	return &Worker{store: st, owner: owner, opts: opts, log: opts.Logger.With("worker", owner)}
 }
 
@@ -101,6 +102,17 @@ func (w *Worker) Run(ctx context.Context) (Summary, error) {
 			return sum, nil
 		}
 
+		if w.opts.Handler == nil {
+			if w.opts.Embedder == nil {
+				return sum, fmt.Errorf("worker requires an embedder")
+			}
+			if err := w.opts.Embedder.Ready(ctx); err != nil {
+				if ctx.Err() != nil {
+					return sum, nil
+				}
+				return sum, err
+			}
+		}
 		job, ok, err := w.store.ClaimJob(ctx, w.owner, w.opts.Lease)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -127,10 +139,12 @@ func (w *Worker) Run(ctx context.Context) (Summary, error) {
 		case resultDead:
 			sum.Failed++
 			sum.Dead++
+		case resultWriteFailed:
+			sum.WriteFailed++
 		case resultDropped:
 			sum.Dropped++
 		}
-		if n := sum.Done + sum.Failed + sum.Dropped; n > 0 && n%50 == 0 {
+		if n := sum.Done + sum.Failed + sum.Dropped + sum.WriteFailed; n > 0 && n%50 == 0 {
 			w.log.Info("progress", "done", sum.Done, "failed", sum.Failed, "dead", sum.Dead, "dropped", sum.Dropped)
 		}
 	}
@@ -143,26 +157,43 @@ const (
 	resultRetried
 	resultDead
 	resultDropped
+	resultWriteFailed
 )
 
-// execute runs the job body and records the outcome. The handler runs on a
-// context that survives cancellation of the run context, so an in-flight job is
-// not cut off mid-write by Ctrl-C, but that context carries the grace deadline:
-// shutdown waits at most Grace for the job to finish. The writes that record the
-// outcome are not cancellable at all, so the attempt always leaves a trace.
+// Let an in-flight request finish on shutdown, with a separate budget for persistence.
 func (w *Worker) execute(ctx context.Context, job store.Job) result {
 	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), w.opts.Grace)
 	defer cancel()
 
-	writeCtx := context.WithoutCancel(ctx)
 	started := time.Now()
 
-	if err := w.invoke(runCtx, job); err != nil {
+	renewed := make(chan struct{})
+	go func() {
+		defer close(renewed)
+		ticker := time.NewTicker(max(time.Millisecond, w.opts.Lease/3))
+		defer ticker.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-ticker.C:
+				if err := w.store.RenewLease(runCtx, job.ID, w.owner, w.opts.Lease); err != nil && runCtx.Err() == nil {
+					w.log.Warn("renew lease", "error", err)
+				}
+			}
+		}
+	}()
+	vector, err := w.invoke(runCtx, job)
+	cancel()
+	<-renewed
+	writeCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer finish()
+	if err != nil {
 		delay := w.backoff(job.Attempts)
 		state, ok, ferr := w.store.FailJob(writeCtx, job.ID, w.owner, time.Now().Add(delay).UnixMilli(), err.Error())
 		if ferr != nil {
 			w.log.Error("record failure", "job", job.ID, "error", ferr)
-			return resultDropped
+			return resultWriteFailed
 		}
 		if !ok {
 			w.log.Debug("dropped stale failure update", "job", job.ID)
@@ -178,10 +209,15 @@ func (w *Worker) execute(ctx context.Context, job store.Job) result {
 		return resultRetried
 	}
 
-	ok, err := w.store.CompleteJob(writeCtx, job.ID, w.owner)
+	var ok bool
+	if w.opts.Handler != nil {
+		ok, err = w.store.CompleteJob(writeCtx, job.ID, w.owner)
+	} else {
+		ok, err = w.store.CompleteEmbedding(writeCtx, job.ID, w.owner, vector)
+	}
 	if err != nil {
 		w.log.Error("record completion", "job", job.ID, "error", err)
-		return resultDropped
+		return resultWriteFailed
 	}
 	if !ok {
 		w.log.Debug("dropped stale completion", "job", job.ID)
@@ -194,7 +230,7 @@ func (w *Worker) execute(ctx context.Context, job store.Job) result {
 
 // invoke runs the handler, turning a panic into an ordinary error so one bad
 // job fails and retries instead of taking the worker down with it.
-func (w *Worker) invoke(ctx context.Context, job store.Job) (err error) {
+func (w *Worker) invoke(ctx context.Context, job store.Job) (vector []int8, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			w.log.Error("handler panicked", "job", job.ID, "kind", job.Kind, "file", job.FileID,
@@ -202,7 +238,17 @@ func (w *Worker) invoke(ctx context.Context, job store.Job) (err error) {
 			err = fmt.Errorf("handler panic: %v", p)
 		}
 	}()
-	return w.opts.Handler(ctx, job)
+	if w.opts.Handler != nil {
+		return nil, w.opts.Handler(ctx, job)
+	}
+	if job.Kind != store.JobKindEmbed {
+		return nil, fmt.Errorf("unsupported job kind %q", job.Kind)
+	}
+	path, err := w.store.FilePath(ctx, job.FileID)
+	if err != nil {
+		return nil, err
+	}
+	return w.opts.Embedder.Embed(ctx, embedder.Image, path)
 }
 
 // backoff returns the wait before attempt n (1-based), doubling each time.
@@ -218,11 +264,6 @@ func (w *Worker) backoff(attempt int) time.Duration {
 		d = w.opts.BackoffMax
 	}
 	return d
-}
-
-func fakeHandler(context.Context, store.Job) error {
-	time.Sleep(FakeJobDuration)
-	return nil
 }
 
 func sleep(ctx context.Context, d time.Duration) bool {
