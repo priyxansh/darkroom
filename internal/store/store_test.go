@@ -1,12 +1,14 @@
 package store
 
 import (
-	"darkroom/artifacts"
 	"database/sql"
 	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"darkroom/artifacts"
 )
 
 func TestOpenTwiceKeepsOneSchemaVersion(t *testing.T) {
@@ -78,5 +80,33 @@ func TestIndexUpgrade(t *testing.T) {
 		if err := st.db.QueryRow("SELECT count(*) FROM vectors").Scan(&n); err != nil || n != 0 {
 			t.Fatal(n, err)
 		}
+	}
+}
+
+func TestEmbeddingOwnershipAndRollback(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	enqueueOne(t, s, "photo")
+	j, ok, err := s.ClaimJob(ctx, "owner", time.Minute)
+	if !ok || err != nil {
+		t.Fatal(err)
+	}
+	v := make([]int8, artifacts.Dimension)
+	v[0] = 1
+	if ok, err := s.CompleteEmbedding(ctx, j.ID, "stale", v); ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	var n int
+	if err := s.db.QueryRow("SELECT count(*) FROM vectors").Scan(&n); err != nil || n != 0 {
+		t.Fatal(n, err)
+	}
+	if _, err := s.db.Exec("DROP TABLE vectors"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.CompleteEmbedding(ctx, j.ID, "owner", v); ok || err == nil {
+		t.Fatal(ok, err)
+	}
+	if state, _ := jobState(t, s, j.ID); state != "claimed" {
+		t.Fatal(state)
 	}
 }

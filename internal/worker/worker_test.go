@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"darkroom/artifacts"
 	"darkroom/internal/store"
 )
 
@@ -192,5 +193,69 @@ func TestWorkerDeadLettersAfterFiveFailures(t *testing.T) {
 	sum := <-done
 	if sum.Dead != 1 {
 		t.Fatalf("summary = %+v, want 1 dead", sum)
+	}
+}
+
+type stub func(string) ([]int8, error)
+
+func (stub) Ready(context.Context) error                                { return nil }
+func (f stub) Embed(_ context.Context, op, path string) ([]int8, error) { return f(path) }
+
+func TestEmbedding(t *testing.T) {
+	st, w := newWorkerTest(t)
+	ctx := t.Context()
+	enqueue(t, st, "good")
+	enqueue(t, st, "bad")
+	w.opts.Lease = 90 * time.Millisecond
+	w.opts.Embedder = stub(func(path string) ([]int8, error) {
+		if path == "bad" {
+			return nil, errors.New("truncated JPEG")
+		}
+		time.Sleep(160 * time.Millisecond)
+		var expires int64
+		if err := st.DB().QueryRow("SELECT lease_expires_at FROM jobs WHERE state='claimed'").Scan(&expires); err != nil || expires <= time.Now().UnixMilli() {
+			t.Errorf("lease expired: %v", err)
+		}
+		v := make([]int8, artifacts.Dimension)
+		v[0] = 42
+		return v, nil
+	})
+	for _, want := range []result{resultDone, resultRetried} {
+		job, ok, err := st.ClaimJob(ctx, w.owner, w.opts.Lease)
+		if !ok || err != nil {
+			t.Fatal(err)
+		}
+		if got := w.execute(ctx, job); got != want {
+			t.Fatalf("got %v want %v", got, want)
+		}
+	}
+	var n int
+	for _, query := range []string{
+		"SELECT count(*) FROM jobs JOIN vectors ON vectors.rowid=jobs.file_id WHERE state='done'",
+		"SELECT count(*) FROM jobs WHERE state='queued' AND last_error='truncated JPEG'",
+	} {
+		if err := st.DB().QueryRow(query).Scan(&n); err != nil || n != 1 {
+			t.Fatal(query, n, err)
+		}
+	}
+}
+
+func TestBlockedShutdown(t *testing.T) {
+	st, w := newWorkerTest(t)
+	enqueue(t, st, "locked")
+	ctx, cancel := context.WithCancel(t.Context())
+	w.opts.Embedder = stub(func(string) ([]int8, error) {
+		tx, err := st.DB().Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { tx.Rollback() })
+		cancel()
+		return make([]int8, artifacts.Dimension), nil
+	})
+	start := time.Now()
+	sum, err := w.Run(ctx)
+	if err != nil || sum.WriteFailed != 1 || sum.Dropped != 0 || time.Since(start) > 2*time.Second {
+		t.Fatal(sum, err, time.Since(start))
 	}
 }

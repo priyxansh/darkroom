@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"time"
 
+	"darkroom/artifacts"
+	"darkroom/embedder"
 	"darkroom/internal/scan"
 	"darkroom/internal/status"
 	"darkroom/internal/store"
@@ -96,6 +98,7 @@ func run(args []string) error {
 	case "work":
 		fs := flag.NewFlagSet("work", flag.ContinueOnError)
 		dbPath := fs.String("db", "./darkroom.db", "path to the SQLite database")
+		models := fs.String("models", artifacts.Directory, "directory containing ONNX models")
 		poll := fs.Duration("poll", worker.DefaultPoll, "wait between empty polls")
 		leaseSeconds := fs.Int("lease", int(worker.DefaultLease/time.Second), "lease duration in seconds")
 		graceSeconds := fs.Int("grace", int(worker.DefaultGrace/time.Second), "longest a single job may run, and the shutdown grace period, in seconds")
@@ -124,18 +127,21 @@ func run(args []string) error {
 		ctx, stop := signalContext()
 		defer stop()
 
+		client := embedder.New(*models, embedder.Image)
+		defer client.Close()
 		w := worker.New(s, "", worker.Options{
-			Poll:   *poll,
-			Lease:  time.Duration(*leaseSeconds) * time.Second,
-			Grace:  time.Duration(*graceSeconds) * time.Second,
-			Logger: slog.New(slog.NewTextHandler(os.Stderr, nil)),
+			Embedder: client,
+			Poll:     *poll,
+			Lease:    time.Duration(*leaseSeconds) * time.Second,
+			Grace:    time.Duration(*graceSeconds) * time.Second,
+			Logger:   slog.New(slog.NewTextHandler(os.Stderr, nil)),
 		})
 		sum, err := w.Run(ctx)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("jobs done %d, failed %d, dead %d, dropped %d\n",
-			sum.Done, sum.Failed, sum.Dead, sum.Dropped)
+		fmt.Printf("jobs done %d, failed %d, dead %d, dropped %d, write failed (job still live) %d\n",
+			sum.Done, sum.Failed, sum.Dead, sum.Dropped, sum.WriteFailed)
 		return nil
 	case "status":
 		fs := flag.NewFlagSet("status", flag.ContinueOnError)
