@@ -9,12 +9,17 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+
+	"darkroom/artifacts"
+	_ "modernc.org/sqlite/vec"
 
 	_ "modernc.org/sqlite"
 )
 
 // SchemaVersion is the version recorded in schema_version by this binary.
-const SchemaVersion = 1
+const SchemaVersion = 2
 
 //go:embed schema.sql
 var schemaSQL string
@@ -78,22 +83,35 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, schemaSQL); err != nil {
+	base, vectors, _ := strings.Cut(schemaSQL, "-- v2")
+	if _, err = tx.ExecContext(ctx, base); err != nil {
 		return fmt.Errorf("apply schema: %w", err)
 	}
-
-	var applied int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_version`).Scan(&applied); err != nil {
-		return fmt.Errorf("read schema_version: %w", err)
+	var version int
+	if err = tx.QueryRowContext(ctx, "SELECT coalesce(max(version),0) FROM schema_version").Scan(&version); err != nil {
+		return err
 	}
-	if applied == 0 {
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO schema_version (version) VALUES (?) ON CONFLICT DO NOTHING`,
-			SchemaVersion,
-		); err != nil {
-			return fmt.Errorf("record schema version: %w", err)
+	if version > SchemaVersion {
+		return fmt.Errorf("unsupported schema version %d", version)
+	}
+	if version < 2 {
+		dim := strconv.Itoa(artifacts.Dimension)
+		ddl := strings.NewReplacer("{{element}}", artifacts.Element, "{{dimension}}", dim).Replace(vectors)
+		if _, err = tx.ExecContext(ctx, ddl); err != nil {
+			return fmt.Errorf("create vector index: %w", err)
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO meta VALUES ('model',?),('dimension',?),('element_type',?),('preprocessing_hash',?)`, artifacts.Model, dim, artifacts.Element, artifacts.Hash()); err != nil {
+			return err
+		}
+		// Completed legacy jobs have no vectors. Preserve their history.
+		if _, err = tx.ExecContext(ctx, `INSERT INTO jobs(kind,file_id)
+ SELECT DISTINCT kind,file_id FROM jobs WHERE kind='embed' AND state='done'
+ ON CONFLICT DO NOTHING`); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "DELETE FROM schema_version; INSERT INTO schema_version(version) VALUES (2)"); err != nil {
+			return err
 		}
 	}
-
 	return tx.Commit()
 }
