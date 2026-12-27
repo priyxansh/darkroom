@@ -100,9 +100,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		if _, err = tx.ExecContext(ctx, ddl); err != nil {
 			return fmt.Errorf("create vector index: %w", err)
 		}
-		// Completed legacy jobs have no vectors. Preserve their history.
+		// Finished and dead legacy jobs have no vectors. Preserve their history.
 		if _, err = tx.ExecContext(ctx, `INSERT INTO jobs(kind,file_id)
- SELECT DISTINCT kind,file_id FROM jobs WHERE kind='embed' AND state='done'
+ SELECT DISTINCT kind,file_id FROM jobs WHERE kind='embed' AND state IN ('done','dead')
  ON CONFLICT DO NOTHING`); err != nil {
 			return err
 		}

@@ -48,8 +48,8 @@ func TestIndexUpgrade(t *testing.T) {
 			}
 			base, _, _ := strings.Cut(schemaSQL, "-- v2")
 			if _, err = db.Exec(base + `INSERT INTO schema_version(version) VALUES(1);
- INSERT INTO files(path,size_bytes,mtime_ns) VALUES('a',1,2);
- INSERT INTO jobs(kind,file_id,state) VALUES('embed',1,'done');`); err != nil {
+ INSERT INTO files(path,size_bytes,mtime_ns) VALUES('a',1,2),('b',1,2);
+ INSERT INTO jobs(kind,file_id,state) VALUES('embed',1,'done'),('embed',2,'dead');`); err != nil {
 				t.Fatal(err)
 			}
 			db.Close()
@@ -66,9 +66,13 @@ func TestIndexUpgrade(t *testing.T) {
 		if !legacy {
 			continue
 		}
-		var pathName string
-		if err := st.db.QueryRow("SELECT path FROM files JOIN jobs ON files.id=jobs.file_id WHERE jobs.id=1 AND state='done'").Scan(&pathName); err != nil || pathName != "a" {
-			t.Fatal(pathName, err)
+		for pathName, state := range map[string]string{"a": "done", "b": "dead"} {
+			var history, queued int
+			err := st.db.QueryRow(`SELECT count(*) FILTER (WHERE state=?), count(*) FILTER (WHERE state='queued')
+ FROM files JOIN jobs ON files.id=jobs.file_id WHERE path=? AND kind='embed'`, state, pathName).Scan(&history, &queued)
+			if err != nil || history != 1 || queued != 1 {
+				t.Fatalf("%s: history=%d queued=%d err=%v", pathName, history, queued, err)
+			}
 		}
 		v, _ := json.Marshal([artifacts.Dimension]int8{1})
 		if _, err := st.db.Exec("INSERT INTO vectors(rowid,embedding) VALUES(1,vec_int8(?))", string(v)); err != nil {
