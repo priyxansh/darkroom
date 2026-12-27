@@ -186,7 +186,8 @@ func (w *Worker) execute(ctx context.Context, job store.Job) result {
 	vector, err := w.invoke(runCtx, job)
 	cancel()
 	<-renewed
-	writeCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	// Match the five-second SQLite busy_timeout configured in store.Open.
+	writeCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer finish()
 	if err != nil {
 		delay := w.backoff(job.Attempts)
