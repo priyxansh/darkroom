@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -108,5 +109,49 @@ func TestEmbeddingOwnershipAndRollback(t *testing.T) {
 	}
 	if state, _ := jobState(t, s, j.ID); state != "claimed" {
 		t.Fatal(state)
+	}
+}
+
+func TestOpenFingerprint(t *testing.T) {
+	for key, want := range map[string]string{
+		"model": artifacts.Model, "dimension": strconv.Itoa(artifacts.Dimension),
+		"element_type": artifacts.Element, "preprocessing_hash": artifacts.Hash(),
+	} {
+		t.Run(key, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "index.db")
+			s, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if _, err := s.db.Exec("DELETE FROM meta WHERE key=?", key); err != nil {
+				t.Fatal(err)
+			}
+			repaired, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			repaired.Close()
+			var got string
+			if err := s.db.QueryRow("SELECT value FROM meta WHERE key=?", key).Scan(&got); err != nil || got != want {
+				t.Fatal(got, err)
+			}
+			if _, err := s.db.Exec("UPDATE meta SET value='changed' WHERE key=?", key); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := Open(path)
+			if err == nil {
+				reopened.Close()
+				t.Fatal("accepted changed fingerprint")
+			}
+			for _, part := range []string{key, "changed", want} {
+				if !strings.Contains(err.Error(), part) {
+					t.Fatalf("missing %q in %v", part, err)
+				}
+			}
+			if err := s.db.QueryRow("SELECT value FROM meta WHERE key=?", key).Scan(&got); err != nil || got != "changed" {
+				t.Fatal(got, err)
+			}
+		})
 	}
 }

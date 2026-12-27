@@ -100,9 +100,6 @@ func (s *Store) migrate(ctx context.Context) error {
 		if _, err = tx.ExecContext(ctx, ddl); err != nil {
 			return fmt.Errorf("create vector index: %w", err)
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO meta VALUES ('model',?),('dimension',?),('element_type',?),('preprocessing_hash',?)`, artifacts.Model, dim, artifacts.Element, artifacts.Hash()); err != nil {
-			return err
-		}
 		// Completed legacy jobs have no vectors. Preserve their history.
 		if _, err = tx.ExecContext(ctx, `INSERT INTO jobs(kind,file_id)
  SELECT DISTINCT kind,file_id FROM jobs WHERE kind='embed' AND state='done'
@@ -113,5 +110,31 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 	}
+	if err := ensureFingerprint(ctx, tx); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+func ensureFingerprint(ctx context.Context, tx *sql.Tx) error {
+	for _, field := range []struct{ key, expected string }{
+		{"model", artifacts.Model},
+		{"dimension", strconv.Itoa(artifacts.Dimension)},
+		{"element_type", artifacts.Element},
+		{"preprocessing_hash", artifacts.Hash()},
+	} {
+		var saved string
+		err := tx.QueryRowContext(ctx, "SELECT value FROM meta WHERE key=?", field.key).Scan(&saved)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			if _, err := tx.ExecContext(ctx, "INSERT INTO meta(key,value) VALUES(?,?)", field.key, field.expected); err != nil {
+				return err
+			}
+		case err != nil:
+			return err
+		case saved != field.expected:
+			return fmt.Errorf("model fingerprint mismatch for %s: saved %q, expected %q", field.key, saved, field.expected)
+		}
+	}
+	return nil
 }
