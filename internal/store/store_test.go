@@ -29,12 +29,27 @@ func TestOpenTwiceKeepsOneSchemaVersion(t *testing.T) {
 	}
 	defer second.Close()
 
-	var rows int
-	if err := second.DB().QueryRow(`SELECT COUNT(*) FROM schema_version`).Scan(&rows); err != nil {
-		t.Fatalf("count schema_version: %v", err)
+	assertV2Schema(t, second)
+}
+
+func assertV2Schema(t *testing.T, s *Store) {
+	t.Helper()
+	var rows, version int
+	if err := s.db.QueryRow("SELECT count(*), max(version) FROM schema_version").Scan(&rows, &version); err != nil || rows != 1 || version != 2 {
+		t.Fatalf("schema_version rows=%d version=%d err=%v", rows, version, err)
 	}
-	if rows != 1 {
-		t.Fatalf("schema_version rows = %d, want 1", rows)
+	for name, kind := range map[string]string{
+		"meta": "table", "vectors": "table",
+		"files_delete_vector": "trigger", "files_invalidate_vector": "trigger",
+	} {
+		var got string
+		if err := s.db.QueryRow("SELECT type FROM sqlite_schema WHERE name=?", name).Scan(&got); err != nil || got != kind {
+			t.Fatalf("%s: type=%q want %q err=%v", name, got, kind, err)
+		}
+	}
+	var fields int
+	if err := s.db.QueryRow("SELECT count(*) FROM meta").Scan(&fields); err != nil || fields != 4 {
+		t.Fatalf("metadata fields=%d err=%v", fields, err)
 	}
 }
 
@@ -46,8 +61,7 @@ func TestIndexUpgrade(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			base, _, _ := strings.Cut(schemaSQL, "-- v2")
-			if _, err = db.Exec(base + `INSERT INTO schema_version(version) VALUES(1);
+			if _, err = db.Exec(schemaSQL + `INSERT INTO schema_version(version) VALUES(1);
  INSERT INTO files(path,size_bytes,mtime_ns) VALUES('a',1,2),('b',1,2);
  INSERT INTO jobs(kind,file_id,state) VALUES('embed',1,'done'),('embed',2,'dead');`); err != nil {
 				t.Fatal(err)
@@ -59,10 +73,7 @@ func TestIndexUpgrade(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer st.Close()
-		var version int
-		if err := st.db.QueryRow("SELECT version FROM schema_version").Scan(&version); err != nil || version != 2 {
-			t.Fatal(version, err)
-		}
+		assertV2Schema(t, st)
 		if !legacy {
 			continue
 		}
