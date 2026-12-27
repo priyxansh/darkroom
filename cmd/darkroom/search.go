@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -49,11 +50,24 @@ func search(args []string) error {
 	if err != nil {
 		return err
 	}
-	matches, err := s.Search(ctx, v, *limit)
+	return searchAndPrint(ctx, s, v, *limit, *asJSON, os.Stdout, os.Stderr)
+}
+
+func searchAndPrint(ctx context.Context, s *store.Store, v []int8, limit int, asJSON bool, out, stderr io.Writer) error {
+	matches, err := s.Search(ctx, v, limit)
 	if err != nil {
 		return err
 	}
-	return printMatches(os.Stdout, matches, *asJSON)
+	if len(matches) == 0 {
+		count, err := s.VectorCount(ctx)
+		if err != nil {
+			return err
+		}
+		if count == 0 {
+			fmt.Fprintln(stderr, "No indexed photos. Run darkroom work to create embeddings.")
+		}
+	}
+	return printMatches(out, matches, asJSON)
 }
 
 func printMatches(out io.Writer, matches []store.Match, asJSON bool) error {
