@@ -8,16 +8,20 @@ import (
 
 // FileStats summarises the files table.
 type FileStats struct {
-	Total  int
-	Hashed int
+	Total   int
+	Hashed  int
+	Vectors int
+	Missing int
 }
 
 // FileStats returns the number of file rows and how many carry a sha256.
 func (s *Store) FileStats(ctx context.Context) (FileStats, error) {
 	var st FileStats
 	err := s.db.QueryRowContext(ctx, `
-		SELECT COUNT(*), COUNT(sha256) FROM files`,
-	).Scan(&st.Total, &st.Hashed)
+		SELECT COUNT(*), COUNT(sha256), (SELECT COUNT(*) FROM vectors),
+ COUNT(*) FILTER (WHERE v.rowid IS NULL)
+ FROM files f LEFT JOIN vectors v ON v.rowid=f.id`,
+	).Scan(&st.Total, &st.Hashed, &st.Vectors, &st.Missing)
 	if err != nil {
 		return FileStats{}, fmt.Errorf("store: read file stats: %w", err)
 	}
