@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -28,12 +29,27 @@ func TestOpenTwiceKeepsOneSchemaVersion(t *testing.T) {
 	}
 	defer second.Close()
 
-	var rows int
-	if err := second.DB().QueryRow(`SELECT COUNT(*) FROM schema_version`).Scan(&rows); err != nil {
-		t.Fatalf("count schema_version: %v", err)
+	assertV2Schema(t, second)
+}
+
+func assertV2Schema(t *testing.T, s *Store) {
+	t.Helper()
+	var rows, version int
+	if err := s.db.QueryRow("SELECT count(*), max(version) FROM schema_version").Scan(&rows, &version); err != nil || rows != 1 || version != 2 {
+		t.Fatalf("schema_version rows=%d version=%d err=%v", rows, version, err)
 	}
-	if rows != 1 {
-		t.Fatalf("schema_version rows = %d, want 1", rows)
+	for name, kind := range map[string]string{
+		"meta": "table", "vectors": "table",
+		"files_delete_vector": "trigger", "files_invalidate_vector": "trigger",
+	} {
+		var got string
+		if err := s.db.QueryRow("SELECT type FROM sqlite_schema WHERE name=?", name).Scan(&got); err != nil || got != kind {
+			t.Fatalf("%s: type=%q want %q err=%v", name, got, kind, err)
+		}
+	}
+	var fields int
+	if err := s.db.QueryRow("SELECT count(*) FROM meta").Scan(&fields); err != nil || fields != 4 {
+		t.Fatalf("metadata fields=%d err=%v", fields, err)
 	}
 }
 
@@ -45,10 +61,9 @@ func TestIndexUpgrade(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			base, _, _ := strings.Cut(schemaSQL, "-- v2")
-			if _, err = db.Exec(base + `INSERT INTO schema_version(version) VALUES(1);
- INSERT INTO files(path,size_bytes,mtime_ns) VALUES('a',1,2);
- INSERT INTO jobs(kind,file_id,state) VALUES('embed',1,'done');`); err != nil {
+			if _, err = db.Exec(schemaSQL + `INSERT INTO schema_version(version) VALUES(1);
+ INSERT INTO files(path,size_bytes,mtime_ns) VALUES('a',1,2),('b',1,2);
+ INSERT INTO jobs(kind,file_id,state) VALUES('embed',1,'done'),('embed',2,'dead');`); err != nil {
 				t.Fatal(err)
 			}
 			db.Close()
@@ -58,16 +73,17 @@ func TestIndexUpgrade(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer st.Close()
-		var version int
-		if err := st.db.QueryRow("SELECT version FROM schema_version").Scan(&version); err != nil || version != 2 {
-			t.Fatal(version, err)
-		}
+		assertV2Schema(t, st)
 		if !legacy {
 			continue
 		}
-		var pathName string
-		if err := st.db.QueryRow("SELECT path FROM files JOIN jobs ON files.id=jobs.file_id WHERE jobs.id=1 AND state='done'").Scan(&pathName); err != nil || pathName != "a" {
-			t.Fatal(pathName, err)
+		for pathName, state := range map[string]string{"a": "done", "b": "dead"} {
+			var history, queued int
+			err := st.db.QueryRow(`SELECT count(*) FILTER (WHERE state=?), count(*) FILTER (WHERE state='queued')
+ FROM files JOIN jobs ON files.id=jobs.file_id WHERE path=? AND kind='embed'`, state, pathName).Scan(&history, &queued)
+			if err != nil || history != 1 || queued != 1 {
+				t.Fatalf("%s: history=%d queued=%d err=%v", pathName, history, queued, err)
+			}
 		}
 		v, _ := json.Marshal([artifacts.Dimension]int8{1})
 		if _, err := st.db.Exec("INSERT INTO vectors(rowid,embedding) VALUES(1,vec_int8(?))", string(v)); err != nil {
@@ -108,5 +124,49 @@ func TestEmbeddingOwnershipAndRollback(t *testing.T) {
 	}
 	if state, _ := jobState(t, s, j.ID); state != "claimed" {
 		t.Fatal(state)
+	}
+}
+
+func TestOpenFingerprint(t *testing.T) {
+	for key, want := range map[string]string{
+		"model": artifacts.Model, "dimension": strconv.Itoa(artifacts.Dimension),
+		"element_type": artifacts.Element, "preprocessing_hash": artifacts.Hash(),
+	} {
+		t.Run(key, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "index.db")
+			s, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if _, err := s.db.Exec("DELETE FROM meta WHERE key=?", key); err != nil {
+				t.Fatal(err)
+			}
+			repaired, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			repaired.Close()
+			var got string
+			if err := s.db.QueryRow("SELECT value FROM meta WHERE key=?", key).Scan(&got); err != nil || got != want {
+				t.Fatal(got, err)
+			}
+			if _, err := s.db.Exec("UPDATE meta SET value='changed' WHERE key=?", key); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := Open(path)
+			if err == nil {
+				reopened.Close()
+				t.Fatal("accepted changed fingerprint")
+			}
+			for _, part := range []string{key, "changed", want} {
+				if !strings.Contains(err.Error(), part) {
+					t.Fatalf("missing %q in %v", part, err)
+				}
+			}
+			if err := s.db.QueryRow("SELECT value FROM meta WHERE key=?", key).Scan(&got); err != nil || got != "changed" {
+				t.Fatal(got, err)
+			}
+		})
 	}
 }

@@ -1,9 +1,12 @@
 package main
 
 import (
+	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"darkroom/artifacts"
 	"darkroom/internal/store"
 )
 
@@ -17,5 +20,41 @@ func TestPrintMatches(t *testing.T) {
 		if err := printMatches(&out, matches, json); err != nil || out.String() != want {
 			t.Fatal(out.String(), err)
 		}
+	}
+}
+
+func TestSearchWithoutMatches(t *testing.T) {
+	s, err := store.Open(filepath.Join(t.TempDir(), "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	query := [artifacts.Dimension]int8{1}
+	for _, tc := range []struct {
+		name    string
+		vector  bool
+		warning string
+	}{
+		{"empty", false, "No indexed photos. Run darkroom work to create embeddings.\n"},
+		{"unmatched vector", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.vector {
+				data, err := json.Marshal(query)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.DB().Exec("INSERT INTO vectors(rowid,embedding) VALUES(1,vec_int8(?))", string(data)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var out, stderr strings.Builder
+			if err := searchAndPrint(t.Context(), s, query[:], 1, true, &out, &stderr); err != nil {
+				t.Fatal(err)
+			}
+			if out.String() != "[]\n" || stderr.String() != tc.warning {
+				t.Fatalf("stdout %q, stderr %q", out.String(), stderr.String())
+			}
+		})
 	}
 }

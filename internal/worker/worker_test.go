@@ -255,7 +255,41 @@ func TestBlockedShutdown(t *testing.T) {
 	})
 	start := time.Now()
 	sum, err := w.Run(ctx)
-	if err != nil || sum.WriteFailed != 1 || sum.Dropped != 0 || time.Since(start) > 2*time.Second {
+	if err != nil || sum.WriteFailed != 1 || sum.Dropped != 0 || time.Since(start) > 6*time.Second {
 		t.Fatal(sum, err, time.Since(start))
+	}
+}
+
+func TestResultWriteWaitsForSQLiteLock(t *testing.T) {
+	st, w := newWorkerTest(t)
+	ctx := t.Context()
+	id := enqueue(t, st, "photo")
+	job, ok, err := st.ClaimJob(ctx, w.owner, w.opts.Lease)
+	if err != nil || !ok {
+		t.Fatalf("claim: ok=%v err=%v", ok, err)
+	}
+	w.opts.Embedder = stub(func(string) ([]int8, error) {
+		v := [artifacts.Dimension]int8{1}
+		return v[:], nil
+	})
+	// The store uses BEGIN IMMEDIATE, so this transaction holds the write lock.
+	lock, err := st.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan error, 1)
+	time.AfterFunc(1500*time.Millisecond, func() { released <- lock.Rollback() })
+	got := w.execute(ctx, job)
+	if err := <-released; err != nil {
+		t.Fatal(err)
+	}
+	if got != resultDone {
+		t.Fatalf("result = %v, want resultDone", got)
+	}
+	if state, _ := jobRow(t, st, id); state != "done" {
+		t.Fatalf("state = %s", state)
+	}
+	if count, err := st.VectorCount(ctx); err != nil || count != 1 {
+		t.Fatal(count, err)
 	}
 }

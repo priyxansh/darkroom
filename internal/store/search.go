@@ -32,3 +32,9 @@ func (s *Store) Search(ctx context.Context, v []int8, limit int) ([]Match, error
 	}
 	return matches, rows.Err()
 }
+
+func (s *Store) VectorCount(ctx context.Context) (int64, error) {
+	var count int64
+	err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM vectors").Scan(&count)
+	return count, err
+}
